@@ -25,5 +25,9 @@ Package.resolved
 *.profraw
 
 
+# Cloudflare / Node
+.wrangler/
+node_modules/
+
 # OS
 .DS_Store
