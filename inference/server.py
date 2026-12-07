@@ -1,7 +1,7 @@
-"""Holler TTS Server — fast streaming inference for Qwen3-TTS on Apple Silicon.
+"""Holler TTS server: streaming Qwen3-TTS inference over HTTP on Apple Silicon.
 
-Single source of truth for Holler inference. Used directly for open-source,
-imported by ivi's thin wrapper for product integration.
+Uses mlx-audio to load the model and codec, with its own generate loop,
+silence trimming, retries, KV-cache carryover and loudness normalization.
 
 API:
   POST /speak — streaming float32 PCM (24kHz mono), chunked transfer encoding
@@ -9,8 +9,6 @@ API:
   GET  /benchmark — 6-sentence RTF/TTFA benchmark
   GET  /health — JSON health check
   GET  / or /test — browser test UI
-
-Performance: RTF ~0.38, TTFA ~139ms on M1 Pro (6-bit affine, 12 codebooks)
 """
 import argparse
 import http.server
@@ -80,7 +78,7 @@ inference_queue = _queue.Queue()
 
 def _mlx_worker():
     """Permanent MLX owner thread. Processes requests forever."""
-    global model, suppress_indices_cache, zero_token_cache
+    global model
 
     print(f"[holler] Loading model from {CHECKPOINT}...", flush=True)
     t0 = time.time()
@@ -101,21 +99,8 @@ def _mlx_worker():
             else:
                 print(f"[holler] Error loading model: {e}", flush=True)
             os._exit(1)
-    mx.set_cache_limit(2 * 1024 * 1024 * 1024)
-
-    global available_voices, DEFAULT_VOICE
-    config = model.config.talker_config
-    spk_id = getattr(config, 'spk_id', None)
-    if spk_id and isinstance(spk_id, dict):
-        available_voices = sorted(spk_id.keys())
-        DEFAULT_VOICE = available_voices[0]
+    prepare_model(model)
     print(f"[holler] Voices: {available_voices} (default: {DEFAULT_VOICE})", flush=True)
-    eos = config.codec_eos_token_id
-    suppress_indices_cache = mx.array(
-        [i for i in range(config.vocab_size - 1024, config.vocab_size) if i != eos],
-        dtype=mx.int32
-    )
-    zero_token_cache = mx.zeros((1, 1), dtype=mx.int32)
 
     print(f"[holler] Warming up...", flush=True)
     t_warm = time.time()
@@ -152,6 +137,25 @@ def _mlx_worker():
 
 
 _worker_ready = threading.Event()
+
+
+def prepare_model(mdl):
+    """Set up the module-level state generate_audio() needs for a loaded model.
+    Call once after mlx_audio.tts.load(); the HTTP server does this for you."""
+    global suppress_indices_cache, zero_token_cache, available_voices, DEFAULT_VOICE
+    mx.set_cache_limit(2 * 1024 * 1024 * 1024)
+    config = mdl.config.talker_config
+    spk_id = getattr(config, 'spk_id', None)
+    if spk_id and isinstance(spk_id, dict):
+        available_voices = sorted(spk_id.keys())
+        if DEFAULT_VOICE not in available_voices:
+            DEFAULT_VOICE = available_voices[0]
+    eos = config.codec_eos_token_id
+    suppress_indices_cache = mx.array(
+        [i for i in range(config.vocab_size - 1024, config.vocab_size) if i != eos],
+        dtype=mx.int32
+    )
+    zero_token_cache = mx.zeros((1, 1), dtype=mx.int32)
 
 
 def load_model():
@@ -809,6 +813,8 @@ def main():
                         help="Local path or HuggingFace repo (default: sentiuminc/holler-0.6b)")
     parser.add_argument("--port", "-p", type=int, default=DEFAULT_PORT,
                         help="Server port (default: 8100)")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="Bind address (default: 127.0.0.1; use 0.0.0.0 to expose on your network)")
     parser.add_argument("--voice", "-v", default=None,
                         help="Default voice (default: first voice in checkpoint)")
     parser.add_argument("--no-ui", action="store_true",
@@ -821,7 +827,7 @@ def main():
         SERVE_UI = False
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        if s.connect_ex(("127.0.0.1", PORT)) == 0:
+        if s.connect_ex((args.host if args.host != "0.0.0.0" else "127.0.0.1", PORT)) == 0:
             print(f"[holler] Error: port {PORT} is already in use. Use -p to specify a different port.", flush=True)
             sys.exit(1)
 
@@ -834,8 +840,8 @@ def main():
             sys.exit(1)
         DEFAULT_VOICE = args.voice
 
-    server = ThreadingServer(("0.0.0.0", PORT), TTSHandler)
-    print(f"[holler] Ready in {time.time()-t0:.1f}s — http://localhost:{PORT}", flush=True)
+    server = ThreadingServer((args.host, PORT), TTSHandler)
+    print(f"[holler] Ready in {time.time()-t0:.1f}s — http://{args.host}:{PORT}", flush=True)
     print(f"[holler] POST /speak — streaming float32 PCM", flush=True)
     print(f"[holler] GET  /tts?text=hello — WAV download", flush=True)
     print(f"[holler] GET  /benchmark — RTF benchmark", flush=True)

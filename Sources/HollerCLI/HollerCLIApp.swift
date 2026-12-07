@@ -20,6 +20,7 @@ struct HollerCLI {
         var session = false
         var tokenDelayMs: UInt64 = 15
         var benchmark = false
+        var rounds = 3
         var debug = false
         var talk = false
 
@@ -65,6 +66,11 @@ struct HollerCLI {
                 noSilenceTrim = true
             case "--benchmark":
                 benchmark = true
+            case "--rounds":
+                guard let v = it.next(), let n = Int(v), n > 0 else {
+                    exitError("--rounds requires a positive integer")
+                }
+                rounds = n
             case "--session":
                 session = true
             case "--token-delay":
@@ -118,7 +124,7 @@ struct HollerCLI {
         }
 
         if benchmark {
-            try await runBenchmark(model: hollerModel, voice: voice)
+            try await runBenchmark(model: hollerModel, modelName: model, voice: voice, rounds: rounds)
         } else if session {
             try await runSession(model: hollerModel, text: text!, voice: voice, output: effectiveOutput, tokenDelayMs: tokenDelayMs)
         } else {
@@ -192,7 +198,7 @@ struct HollerCLI {
         print("[holler] Saved to \(output)")
     }
 
-    static func runBenchmark(model: HollerModel, voice: String) async throws {
+    static func runBenchmark(model: HollerModel, modelName: String, voice: String, rounds: Int) async throws {
         let sentences = [
             "Okay so I checked and the meeting got moved to three thirty tomorrow.",
             "The file you were looking for is in your Downloads folder, not your Desktop.",
@@ -201,51 +207,60 @@ struct HollerCLI {
             "I compared both and honestly the second option has way better reviews, I would go with that one if the budget allows.",
             "Sure, I can look into that for you. Give me a second and I will have an answer ready.",
         ]
+        let sampleRate = await model.sampleRate
+        let codebooks = model.configuration.codebooks
 
-        print("[holler] Benchmark (\(sentences.count) sentences)")
-        print(String(repeating: "=", count: 70))
-        let header = "Text".padding(toLength: 45, withPad: " ", startingAt: 0)
-            + "  TTFA   Total  Audio    RTF"
-        print(header)
-        print(String(repeating: "-", count: 70))
+        print("[holler] Benchmark: \(modelName), \(codebooks) codebooks, voice \(voice), "
+              + "\(sentences.count) sentences x \(rounds) rounds")
 
-        var totalRTF: Double = 0
-        var totalTTFA: Double = 0
+        // Warm-up generation, not counted.
+        for try await _ in model.stream("Warming up.", voice: voice) {}
 
-        for text in sentences {
-            let t0 = Date()
-            var ttfa: Double?
-            var totalSamples = 0
+        print(String(repeating: "-", count: 72))
+        print("Text".padding(toLength: 46, withPad: " ", startingAt: 0) + "   TTFA    Total  Audio    RTF")
+        print(String(repeating: "-", count: 72))
 
-            for try await chunk in model.stream(text, voice: voice) {
-                if ttfa == nil {
-                    ttfa = Date().timeIntervalSince(t0) * 1000
+        var ttfas: [Double] = []
+        var rtfs: [Double] = []
+
+        for _ in 0..<rounds {
+            for text in sentences {
+                let t0 = Date()
+                var ttfa: Double?
+                var totalSamples = 0
+
+                for try await chunk in model.stream(text, voice: voice) {
+                    if ttfa == nil { ttfa = Date().timeIntervalSince(t0) * 1000 }
+                    totalSamples += chunk.samples.count
                 }
-                totalSamples += chunk.samples.count
+
+                let totalMs = Date().timeIntervalSince(t0) * 1000
+                let audioS = Double(totalSamples) / Double(sampleRate)
+                guard let ttfa, audioS > 0 else {
+                    print("\(String(text.prefix(44)))  (no audio)")
+                    continue
+                }
+                let rtf = (totalMs / 1000) / audioS
+                ttfas.append(ttfa)
+                rtfs.append(rtf)
+
+                let display = String(text.prefix(44)).padding(toLength: 46, withPad: " ", startingAt: 0)
+                print(display
+                      + String(format: "%5.0fms %6.0fms %5.1fs  %.3f", ttfa, totalMs, audioS, rtf))
             }
-
-            let totalMs = Date().timeIntervalSince(t0) * 1000
-            let sampleRate = await model.sampleRate
-            let audioS = Double(totalSamples) / Double(sampleRate)
-            let rtf = audioS > 0 ? (totalMs / 1000) / audioS : 999
-
-            let ttfaStr = ttfa.map { String(format: "%.0f", $0) + "ms" } ?? "—"
-            let display = String(text.prefix(44)).padding(toLength: 45, withPad: " ", startingAt: 0)
-            let line = "\(display) \(ttfaStr.padding(toLength: 6, withPad: " ", startingAt: 0))"
-                + " \(String(format: "%.0f", totalMs).padding(toLength: 5, withPad: " ", startingAt: 0))ms"
-                + " \(String(format: "%.1f", audioS).padding(toLength: 5, withPad: " ", startingAt: 0))s"
-                + " \(String(format: "%.3f", rtf))"
-            print(line)
-
-            totalRTF += rtf
-            totalTTFA += ttfa ?? 0
         }
 
-        let avgRTF = totalRTF / Double(sentences.count)
-        let avgTTFA = totalTTFA / Double(sentences.count)
-        print("")
-        print("Avg RTF: \(String(format: "%.3f", avgRTF)), Avg TTFA: \(String(format: "%.0f", avgTTFA))ms")
-        print("Target RTF <= 1.00: \(avgRTF <= 1.00 ? "PASS" : "FAIL")")
+        guard !ttfas.isEmpty else { return }
+        let medianRTF = median(rtfs)
+        print(String(repeating: "-", count: 72))
+        print(String(format: "Median TTFA: %.0fms   Median RTF: %.2f (%.1fx real-time)   n=%d",
+                     median(ttfas), medianRTF, 1 / medianRTF, ttfas.count))
+    }
+
+    static func median(_ values: [Double]) -> Double {
+        let sorted = values.sorted()
+        let mid = sorted.count / 2
+        return sorted.count % 2 == 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid]
     }
 
     private actor SessionStats {
@@ -299,19 +314,20 @@ struct HollerCLI {
 
     static func printUsage() {
         print("""
-        holler — Production-quality TTS for Holler voices
+        holler — streaming text-to-speech on Apple Silicon
 
         Usage:
           holler --text "Hello world"                   Synthesize to output.wav
           holler --text "Hello world" --talk             Synthesize and play through speakers
           holler --session --text "Long paragraph."      LLM streaming simulation
-          holler --benchmark                             Run 6-sentence benchmark
+          holler --benchmark                             Run the TTFA/RTF benchmark
 
         Options:
           --text, -t <string>         Text to synthesize
           --talk                      Play audio through speakers instead of saving
           --session                   LLM streaming simulation (token-by-token feed)
-          --benchmark                 Run 6-sentence streaming benchmark
+          --benchmark                 Streaming benchmark: 6 sentences, median TTFA and RTF
+          --rounds <int>              Benchmark rounds (default: 3)
           --voice, -v <name>          Voice name (default: kit)
           --model, -m <path-or-repo>  Model path or HF repo (default: sentiuminc/holler-0.6b)
           --6bit                      Use 6-bit quantized model (sentiuminc/holler-0.6b-6bit)
