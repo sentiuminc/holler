@@ -6,7 +6,7 @@ Usage:
   python generate_voice_batch.py --batch 2 --count 200
 
 Each batch gets a different random seed for variety. Outputs to
-~/Downloads/voice-batches/batch_N/ with raw .wav files + prompts.txt
+out/voice-batches/batch_N/ (or --output) with raw .wav files + prompts.txt
 """
 
 import argparse
@@ -159,11 +159,12 @@ def main():
     parser.add_argument("--batch", type=int, required=True, help="Batch number (affects seed)")
     parser.add_argument("--count", type=int, default=200, help="Clips per batch")
     parser.add_argument("--temperature", type=float, default=0.9, help="Generation temperature")
+    parser.add_argument("--output", default=None, help="Output directory (default: out/voice-batches/batch_N)")
     args = parser.parse_args()
 
     random.seed(args.batch * 1000)
 
-    out_dir = Path(f"/Users/nagy/Downloads/voice-batches/batch_{args.batch}")
+    out_dir = Path(args.output or f"out/voice-batches/batch_{args.batch}")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # Distribution: 45% male, 40% female, 15% neutral

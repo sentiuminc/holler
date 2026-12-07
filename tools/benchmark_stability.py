@@ -15,16 +15,17 @@ Usage:
   python benchmark_stability.py --checkpoint checkpoints/holler-6voice-v1-6bit --samples 20
 
   # Analyze existing samples only
-  python benchmark_stability.py --analyze-dir ~/Downloads/holler-stability-test/6bit
+  python benchmark_stability.py --analyze-dir out/holler-stability-test/6bit
 
   # Compare two checkpoints
   python benchmark_stability.py --checkpoint checkpoints/holler-6voice-v1-6bit --samples 20 --label 6bit
   python benchmark_stability.py --checkpoint checkpoints/holler-6voice-v1-bf16 --samples 20 --label bf16
-  python benchmark_stability.py --compare ~/Downloads/holler-stability-test/6bit ~/Downloads/holler-stability-test/bf16
+  python benchmark_stability.py --compare out/holler-stability-test/6bit out/holler-stability-test/bf16
 """
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -34,9 +35,9 @@ import soundfile as sf
 from scipy import signal as sig
 
 SR = 24000
-FLUIDAUDIO_CLI = os.path.expanduser(
-    "~/Desktop/Files/AI/ivi/audio-test/FluidAudio/.build/arm64-apple-macosx/debug/fluidaudiocli"
-)
+# Optional speech-to-text round trip via FluidAudio's CLI (Parakeet). Set
+# FLUIDAUDIO_CLI to its path; STT checks are skipped if it isn't found.
+FLUIDAUDIO_CLI = os.path.expanduser(os.environ.get("FLUIDAUDIO_CLI", "fluidaudiocli"))
 
 VOICES = ["kit", "dakota", "nora", "joe", "oliver", "tessa"]
 
@@ -195,7 +196,7 @@ def detect_repetition(audio, sr, window_ms=200, hop_ms=50, threshold=0.97, min_c
 
 def transcribe_wav(wav_path):
     """Transcribe a WAV file using FluidAudio Parakeet. Returns (text, confidence)."""
-    if not os.path.exists(FLUIDAUDIO_CLI):
+    if not (os.path.exists(FLUIDAUDIO_CLI) or shutil.which(FLUIDAUDIO_CLI)):
         return None, None
     try:
         result = subprocess.run(
@@ -495,7 +496,7 @@ def main():
     parser.add_argument("--compare", nargs=2, metavar=("DIR_A", "DIR_B"), help="Compare two sample directories")
     parser.add_argument("--compare-labels", nargs=2, default=["A", "B"], help="Labels for comparison")
     parser.add_argument("--holler-bin", default="./holler", help="Path to holler CLI binary")
-    parser.add_argument("--output-dir", "-o", help="Output directory (default: ~/Downloads/holler-stability-test/<label>)")
+    parser.add_argument("--output-dir", "-o", help="Output directory (default: out/holler-stability-test/<label>)")
     parser.add_argument("--voices", nargs="+", help="Voices to test (default: all 6)")
     parser.add_argument("--json", help="Save per-clip results to JSON file")
     parser.add_argument("--no-stt", action="store_true", help="Skip STT round-trip (faster)")
@@ -519,7 +520,7 @@ def main():
         parser.error("Need --checkpoint for generation or --analyze-dir for analysis")
 
     label = args.label or Path(args.checkpoint).name
-    output_dir = args.output_dir or os.path.expanduser(f"~/Downloads/holler-stability-test/{label}")
+    output_dir = args.output_dir or f"out/holler-stability-test/{label}"
 
     print(f"Generating {args.samples} samples per voice from {args.checkpoint}")
     print(f"Output: {output_dir}\n")

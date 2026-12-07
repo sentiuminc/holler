@@ -1,11 +1,15 @@
 #!/bin/bash
-# Vast.ai instance setup for Holler: model training (SFT).
-# Run once after SSH is up. Assumes /workspace exists (Vast.ai default).
+# GPU instance setup for Holler training (SFT). Run once after SSH is up.
+# Assumes /workspace exists (Vast.ai default).
 #
-# Pulls cached pip wheels + models from R2 first, so pip installs
-# and model downloads are local (no PyPI/HuggingFace dependency).
+# Training data and an optional dependency cache (pip wheels + base models)
+# are pulled from an S3-compatible bucket (we use Cloudflare R2) via rclone:
 #
-#   ssh root@<instance> 'bash -s' < remote_setup.sh
+#   export R2_ACCESS_KEY_ID=... R2_SECRET_ACCESS_KEY=... R2_ENDPOINT=https://<account>.r2.cloudflarestorage.com
+#   ssh root@<instance> "R2_ACCESS_KEY_ID=$R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY=$R2_SECRET_ACCESS_KEY R2_ENDPOINT=$R2_ENDPOINT bash -s" < remote_setup.sh
+#
+# Bucket layout: holler/training-data/<voice>/{audio/,ref.wav}, holler/training-data/train_multivoice.jsonl,
+# and optionally holler/instance-cache/{pip-cache,models-cache}.tar.gz.
 #
 set -e
 
@@ -28,9 +32,8 @@ if ! command -v rclone &>/dev/null; then
   curl -sSL https://rclone.org/install.sh | bash
 fi
 
-if [ -z "$R2_ACCESS_KEY_ID" ] || [ -z "$R2_SECRET_ACCESS_KEY" ]; then
-  echo "ERROR: R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY must be set"
-  echo "  export R2_ACCESS_KEY_ID=... R2_SECRET_ACCESS_KEY=..."
+if [ -z "$R2_ACCESS_KEY_ID" ] || [ -z "$R2_SECRET_ACCESS_KEY" ] || [ -z "$R2_ENDPOINT" ]; then
+  echo "ERROR: R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY and R2_ENDPOINT must be set"
   exit 1
 fi
 
@@ -41,7 +44,7 @@ type = s3
 provider = Cloudflare
 access_key_id = ${R2_ACCESS_KEY_ID}
 secret_access_key = ${R2_SECRET_ACCESS_KEY}
-endpoint = https://ACCOUNT_ID.r2.cloudflarestorage.com
+endpoint = ${R2_ENDPOINT}
 no_check_bucket = true
 CONF
 
@@ -85,7 +88,6 @@ echo "=== Installing flash-attn 2.7.3 (cached = instant, otherwise builds ~5 min
 MAX_JOBS=4 $PIP install -q flash-attn==2.7.3 --no-build-isolation
 
 # ── Models (skip if already restored from cache) ────────────────────
-export HF_TOKEN="REDACTED"
 
 if [ ! -f models/0.6B-Base/model.safetensors ]; then
   echo "=== Downloading 0.6B-Base (not in cache) ==="

@@ -3,7 +3,7 @@
 # Assumes remote_setup.sh has been run (venv, models, Qwen3-TTS repo exist).
 #
 # Single-voice usage:
-#   bash remote_train.sh katie
+#   bash remote_train.sh kit
 #
 # Multi-voice usage:
 #   bash remote_train.sh --multi
@@ -18,7 +18,7 @@
 set -e
 
 PY=/workspace/.venv/bin/python3
-VOICE="${1:-katie}"
+VOICE="${1:?usage: remote_train.sh <voice>}"
 
 cd /workspace/Qwen3-TTS/finetuning
 

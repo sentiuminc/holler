@@ -3,7 +3,7 @@
 
 Usage:
   python inference/test_checkpoint.py checkpoints/holler-kit-dakota-6bit kit dakota
-  python inference/test_checkpoint.py path/to/checkpoint voice1 voice2 --output ~/Downloads/samples
+  python inference/test_checkpoint.py path/to/checkpoint voice1 voice2 --output out/samples
 """
 import argparse
 import time

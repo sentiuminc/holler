@@ -68,7 +68,7 @@ def train():
     parser.add_argument("--lr", type=float, default=1e-7)
     parser.add_argument("--num_epochs", type=int, default=2)
     parser.add_argument("--voice_slot_map_json", type=str, required=True,
-                        help='JSON string mapping voice_name -> slot, e.g. \'{"katie":3000,"joe":3001}\'')
+                        help='JSON string mapping voice_name -> slot, e.g. \'{"kit":3000,"dakota":3001}\'')
     parser.add_argument("--speaker_encoder_model", type=str, default=None,
                         help="Path to model with speaker encoder (e.g. Base) if init model lacks one (e.g. CustomVoice)")
     args = parser.parse_args()

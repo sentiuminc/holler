@@ -11,6 +11,9 @@ samples/
 # Keep reference wavs and jsonl manifests tracked
 !voices/*/ref.wav
 
+# Tool output
+out/
+
 # Python
 __pycache__/
 *.pyc
@@ -23,7 +26,6 @@ Package.resolved
 /holler
 /mlx-swift_Cmlx.bundle
 *.profraw
-
 
 # Cloudflare / Node
 .wrangler/

@@ -415,7 +415,7 @@ def load_clips(voice_dir):
 
 def main():
     parser = argparse.ArgumentParser(description="Audio Curation Tool")
-    parser.add_argument("--voice", "-v", required=True, help="Voice name (e.g. katie, joe)")
+    parser.add_argument("--voice", "-v", required=True, help="Voice name (e.g. kit, joe)")
     parser.add_argument("--port", "-p", type=int, default=8200)
     args = parser.parse_args()
 

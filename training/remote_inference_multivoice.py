@@ -30,7 +30,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--checkpoint", required=True)
     ap.add_argument("--output_dir", default="/workspace/inference_samples")
-    ap.add_argument("--voices", nargs="+", default=["katie", "joe"])
+    ap.add_argument("--voices", nargs="+", default=["kit", "dakota", "nora", "joe", "oliver", "tessa"])
     ap.add_argument("--max_new_tokens", type=int, default=400)
     args = ap.parse_args()
 

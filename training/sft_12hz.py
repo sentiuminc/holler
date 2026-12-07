@@ -40,7 +40,7 @@ def train():
     parser.add_argument("--batch_size", type=int, default=2)
     parser.add_argument("--lr", type=float, default=1e-7)
     parser.add_argument("--num_epochs", type=int, default=2)
-    parser.add_argument("--speaker_name", type=str, default="katie")
+    parser.add_argument("--speaker_name", type=str, default="kit")
     parser.add_argument("--save_every_steps", type=int, default=0, help="Save checkpoint every N steps (0=epoch-only)")
     args = parser.parse_args()
 

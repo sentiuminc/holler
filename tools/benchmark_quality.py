@@ -15,10 +15,10 @@ Usage:
   python benchmark_quality.py -c checkpoints/holler-6voice-v1-6bit
 
   # Analyze existing samples only
-  python benchmark_quality.py --analyze-dir ~/Downloads/holler-bench/v1-6bit
+  python benchmark_quality.py --analyze-dir out/holler-bench/v1-6bit
 
   # Compare two runs
-  python benchmark_quality.py --compare ~/Downloads/holler-bench/v1 ~/Downloads/holler-bench/v2
+  python benchmark_quality.py --compare out/holler-bench/v1 out/holler-bench/v2
 
   # Quick run (3 paragraphs instead of 10)
   python benchmark_quality.py -c checkpoints/holler-6voice-v1-6bit --quick
@@ -708,7 +708,7 @@ def main():
         parser.error("Need --checkpoint or --analyze-dir or --compare")
 
     label = args.label or Path(args.checkpoint).name
-    output_dir = args.output_dir or os.path.expanduser(f"~/Downloads/holler-bench/{label}")
+    output_dir = args.output_dir or f"out/holler-bench/{label}"
     paragraphs = PARAGRAPHS[:3] if args.quick else PARAGRAPHS
     mode_str = "raw --text (no guardrails)" if args.raw else "--session (with guardrails)"
 

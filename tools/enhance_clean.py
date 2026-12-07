@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
-"""[CURRENT — use this for all Holler training data and VoiceDesign output]
-
-Enhancement pipeline for clean synthetic TTS audio: 1.7B cloner output and
-VoiceDesign candidates. Replaces both enhance_clips.py and enhance_voicedesign.py.
-Validated 2026-05-02 against both on Kit, Dakota, Nora, and Joe.
+"""Enhancement pipeline for clean synthetic TTS audio (1.7B cloner output and
+VoiceDesign candidates). Used for all Holler training data.
 
 Pipeline: Trim → K-weighted LUFS normalize → IIR notch de-ess
 
@@ -18,21 +15,21 @@ What each stage does and why:
 2. K-WEIGHTED LUFS NORMALIZE — measures loudness per ITU-R BS.1770: runs audio
    through two biquad filters (high-shelf pre-filter + high-pass) to mimic how
    human hearing weights frequencies, then measures RMS of the filtered signal
-   and applies -0.691dB offset. Computes gain needed to hit -18 LUFS, then clips
-   to a -3dBFS peak ceiling. Linear gain only — no compression, no dynamics.
+   and applies -0.691dB offset. Computes gain needed to hit the target (default
+   -22 LUFS), then limits to the peak ceiling. Linear gain only — no compression.
    Why not RMS+3: the +3 shortcut lands 2-3dB hot depending on spectral content
    (measured: -19.4 LUFS actual vs -22.0 target on Nora using the old shortcut).
-   Target changed from -22 to -18 LUFS (2026-05-02) — voice assistant output
-   should match podcast/Siri loudness, not broadcast TV.
+   All shipped voices were trained at -22 LUFS except Nora at -24 (she runs hot;
+   see docs/training-runbook.md). Loudness at inference is set by the AGC, not here.
 
 3. IIR NOTCH at 5500Hz (Q=3.0) — single biquad notch filter targeting the
    center of the sibilance band (S, T, Ch sounds). No STFT, no spectral
    reconstruction, zero chirping or musical noise artifacts. Narrower and more
-   effective than the STFT de-esser in enhance_clips.py (measured: 0.0036 vs
+   effective than an STFT de-esser (measured: 0.0036 vs
    0.0052 sibilance 4-10kHz on Nora, 31% more reduction). Q=3.0 keeps the notch
    tight — only the sibilance center is cut, not the surrounding presence.
 
-What was removed vs enhance_clips.py and why:
+What an earlier, heavier pipeline did and why it was dropped:
 - DeepFilterNet3: neural denoiser that takes seconds per clip and adds artifacts
   on audio that has no noise to remove. Zero measured benefit on cloner output.
 - STFT de-esser: less effective than IIR notch and introduces spectral chirping.
@@ -43,7 +40,7 @@ Runs in seconds for 500 clips (no model load, pure scipy signal processing).
 
 Usage:
   python enhance_clean.py --input voices/nora/training-data/audio-original --output voices/nora/training-data/audio
-  python enhance_clean.py --input <dir> --output <dir> --notch-freq 5500 --notch-q 3.0 --lufs -18
+  python enhance_clean.py --input <dir> --output <dir> --notch-freq 5500 --notch-q 3.0 --lufs -22
 """
 import argparse
 from pathlib import Path
@@ -102,7 +99,7 @@ def notch_deess(audio, sr, freq=5500, q=3.0):
     return lfilter(b, a, audio).astype(np.float32)
 
 
-def enhance(audio, sr=24000, target_lufs=-18.0, peak_ceiling=-1.0,
+def enhance(audio, sr=24000, target_lufs=-22.0, peak_ceiling=-1.0,
             notch_freq=5500, notch_q=3.0, skip_notch=False):
     audio = trim_silence(audio, sr)
     audio = lufs_normalize(audio, sr, target_lufs, peak_ceiling)
@@ -117,7 +114,7 @@ def main():
     parser.add_argument("--output", required=True)
     parser.add_argument("--notch-freq", type=float, default=5500)
     parser.add_argument("--notch-q", type=float, default=3.0)
-    parser.add_argument("--lufs", type=float, default=-18.0)
+    parser.add_argument("--lufs", type=float, default=-22.0)
     parser.add_argument("--peak-ceiling", type=float, default=-1.0)
     parser.add_argument("--skip-notch", action="store_true")
     args = parser.parse_args()

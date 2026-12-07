@@ -5,7 +5,7 @@ For quick testing of reference clips before committing to full training data gen
 
 Usage:
   python clone_sample.py --ref audio.wav --ref-text "transcript of audio.wav" --text "what to say" --count 5
-  python clone_sample.py --ref audio.wav --ref-text "transcript" --text "what to say" --output ~/Downloads/clones
+  python clone_sample.py --ref audio.wav --ref-text "transcript" --text "what to say" --output out/clones
   python clone_sample.py --ref audio.wav --ref-text "transcript" --text "what to say" --count 10 --temperature 0.9
 """
 import argparse
@@ -26,7 +26,7 @@ def main():
     parser.add_argument("--ref-text", required=True, help="Exact transcript of the reference audio")
     parser.add_argument("--text", default=DEFAULT_TEXT, help="Text for the clone to say (default: assistant sample)")
     parser.add_argument("--count", type=int, default=5, help="Number of clones to generate (default: 5)")
-    parser.add_argument("--output", default=None, help="Output directory (default: ~/Downloads/clone-samples/)")
+    parser.add_argument("--output", default=None, help="Output directory (default: out/clone-samples/)")
     parser.add_argument("--temperature", type=float, default=0.85, help="Sampling temperature (default: 0.85)")
     args = parser.parse_args()
 
@@ -34,7 +34,7 @@ def main():
     if not ref_path.exists():
         sys.exit(f"ERROR: Reference file not found: {ref_path}")
 
-    out_dir = Path(args.output) if args.output else Path.home() / "Downloads" / "clone-samples"
+    out_dir = Path(args.output) if args.output else Path("out/clone-samples")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     ref_name = ref_path.stem
