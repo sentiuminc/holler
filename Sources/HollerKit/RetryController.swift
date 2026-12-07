@@ -1,3 +1,5 @@
+/// Decides whether a generation attempt is good enough, should be retried,
+/// or should be given up on.
 public struct RetryController: Sendable {
     public let maxRetries: Int
     public let temperatureStep: Float
@@ -15,8 +17,15 @@ public struct RetryController: Sendable {
         case giveUp
     }
 
-    /// Evaluate whether a generation attempt should be accepted, retried, or abandoned.
-    /// Port of server.py `generate_audio()` L424-484 retry logic.
+    /// Sampling temperature for a given attempt. Attempt 0 uses the base
+    /// temperature; each retry adds `temperatureStep`, capped at 1.0.
+    public func temperature(forAttempt attempt: Int, baseTemperature: Float) -> Float {
+        guard attempt > 0 else { return baseTemperature }
+        return min(baseTemperature + Float(attempt) * temperatureStep, 1.0)
+    }
+
+    /// Evaluate a finished attempt. Audio shorter than
+    /// `wordCount × minAudioSecondsPerWord` counts as a failed generation.
     public func evaluate(
         attempt: Int,
         baseTemperature: Float,
@@ -26,7 +35,7 @@ public struct RetryController: Sendable {
     ) -> Decision {
         let minSamples = Int(Float(wordCount) * minAudioSecondsPerWord * Float(sampleRate))
 
-        if totalSamples >= minSamples {
+        if totalSamples > 0, totalSamples >= minSamples {
             return .accept
         }
 
@@ -34,7 +43,6 @@ public struct RetryController: Sendable {
             return .giveUp
         }
 
-        let nextTemp = min(baseTemperature + Float(attempt + 1) * temperatureStep, 1.0)
-        return .retry(temperature: nextTemp)
+        return .retry(temperature: temperature(forAttempt: attempt + 1, baseTemperature: baseTemperature))
     }
 }

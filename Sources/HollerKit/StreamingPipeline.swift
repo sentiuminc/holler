@@ -25,7 +25,7 @@ struct StreamingPipeline {
     private(set) var aborted = false
     private(set) var totalSamplesYielded = 0
 
-    init(config: HollerConfiguration, sampleRate: Int = 24000, isCarryover: Bool = false, voice: String = "") {
+    init(config: HollerConfiguration, sampleRate: Int = 24000, isCarryover: Bool = false) {
         self.config = config
         self.sampleRate = sampleRate
         self.speechStarted = isCarryover

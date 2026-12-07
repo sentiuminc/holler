@@ -1,17 +1,30 @@
 import Foundation
+import os
 
-public final class HollerModel: @unchecked Sendable {
+/// A loaded Holler model. Thread-safe: all inference is serialized through
+/// an internal actor, and `configuration` is guarded by a lock.
+public final class HollerModel: Sendable {
     private let actor: InferenceActor
-    public var configuration: HollerConfiguration
+    private let configurationLock: OSAllocatedUnfairLock<HollerConfiguration>
+
+    /// Settings applied to every new `stream()`, `synthesize()` and `makeSession()` call.
+    /// Changing it does not affect generations that are already running.
+    public var configuration: HollerConfiguration {
+        get { configurationLock.withLock { $0 } }
+        set { configurationLock.withLock { $0 = newValue } }
+    }
 
     private init(actor: InferenceActor, configuration: HollerConfiguration) {
         self.actor = actor
-        self.configuration = configuration
+        self.configurationLock = OSAllocatedUnfairLock(initialState: configuration)
     }
 
-    /// Load a Holler model from a HuggingFace repo or local directory path.
+    /// Load a Holler model from a Hugging Face repo or a local directory.
+    ///
+    /// - Parameter repo: `sentiuminc/holler-0.6b` (bf16, default),
+    ///   `sentiuminc/holler-0.6b-6bit`, or a path to a local checkpoint.
     public static func load(
-        repo: String = "sentiuminc/holler-0.6b-6bit",
+        repo: String = "sentiuminc/holler-0.6b",
         configuration: HollerConfiguration = HollerConfiguration()
     ) async throws -> HollerModel {
         let actor = InferenceActor()
@@ -31,12 +44,13 @@ public final class HollerModel: @unchecked Sendable {
         get async { await actor.sampleRate }
     }
 
-    /// Stream production-quality audio (silence-trimmed, retried).
-    /// Yields chunks as they are generated (~130ms TTFA for first chunk).
+    /// Stream audio for one piece of text, with leading silence trimmed and
+    /// failed generations retried.
     ///
-    /// Retry strategy: first attempt streams chunks directly to the caller.
-    /// If it aborts (no speech / too short), subsequent attempts collect all
-    /// chunks first to avoid yielding audio from a failed generation.
+    /// Retry strategy: the first attempt streams chunks directly to the caller
+    /// for low time-to-first-audio. If it produces no speech at all, later
+    /// attempts collect their chunks first, so audio from a failed attempt is
+    /// never yielded.
     public func stream(
         _ text: String,
         voice: String
@@ -55,83 +69,75 @@ public final class HollerModel: @unchecked Sendable {
 
                     let sampleRate = await actor.sampleRate
                     let retry = RetryController(config: config)
-                    var attempt = 0
 
+                    // First attempt: stream chunks straight through.
+                    var streamedSamples = 0
+                    let aborted = try await actor.generateStreamProcessed(
+                        text: text,
+                        voice: voice,
+                        config: config,
+                        temperature: config.temperature,
+                        cacheState: nil,
+                        resetDecoder: true
+                    ) { chunk in
+                        streamedSamples += chunk.samples.count
+                        continuation.yield(chunk)
+                    }
+
+                    // Finished normally, or aborted after audio was already
+                    // yielded (we can't take it back): done.
+                    if !aborted || streamedSamples > 0 {
+                        continuation.finish()
+                        return
+                    }
+
+                    guard config.maxRetries > 0 else {
+                        continuation.finish(throwing: HollerError.allRetriesFailed(attempts: 1))
+                        return
+                    }
+
+                    // Retries: collect chunks, only yield a successful attempt.
+                    var attempt = 1
                     while true {
-                        let temp = attempt == 0
-                            ? config.temperature
-                            : min(config.temperature + Float(attempt) * config.retryTemperatureStep, 1.0)
-
-                        if attempt == 0 {
-                            // First attempt: stream chunks directly for low TTFA
-                            var totalSamples = 0
-                            let aborted = try await actor.generateStreamProcessed(
-                                text: text,
-                                voice: voice,
-                                config: config,
-                                temperature: temp,
-                                cacheState: nil,
-                                resetDecoder: true
-                            ) { chunk in
-                                totalSamples += chunk.samples.count
-                                continuation.yield(chunk)
-                            }
-
-                            if !aborted {
-                                continuation.finish()
-                                return
-                            }
-
-                            // First attempt aborted — if we already yielded audio,
-                            // we can't un-yield it. Accept what we have or retry.
-                            if totalSamples > 0 {
-                                continuation.finish()
-                                return
-                            }
-                        } else {
-                            // Retry attempts: collect chunks, only yield if successful
-                            var collected: [HollerAudioChunk] = []
-                            _ = try await actor.generateStreamProcessed(
-                                text: text,
-                                voice: voice,
-                                config: config,
-                                temperature: temp,
-                                cacheState: nil,
-                                resetDecoder: true
-                            ) { chunk in
-                                collected.append(chunk)
-                            }
-
-                            let totalSamples = collected.reduce(0) { $0 + $1.samples.count }
-
-                            let decision = retry.evaluate(
-                                attempt: attempt,
-                                baseTemperature: config.temperature,
-                                totalSamples: totalSamples,
-                                sampleRate: sampleRate,
-                                wordCount: wordCount
-                            )
-
-                            switch decision {
-                            case .accept:
-                                for chunk in collected { continuation.yield(chunk) }
-                                continuation.finish()
-                                return
-                            case .retry:
-                                attempt += 1
-                                continue
-                            case .giveUp:
-                                if !collected.isEmpty {
-                                    for chunk in collected { continuation.yield(chunk) }
-                                    continuation.finish()
-                                } else {
-                                    continuation.finish(throwing: HollerError.allRetriesFailed(attempts: attempt + 1))
-                                }
-                                return
-                            }
+                        try Task.checkCancellation()
+                        let temp = retry.temperature(forAttempt: attempt, baseTemperature: config.temperature)
+                        var collected: [HollerAudioChunk] = []
+                        _ = try await actor.generateStreamProcessed(
+                            text: text,
+                            voice: voice,
+                            config: config,
+                            temperature: temp,
+                            cacheState: nil,
+                            resetDecoder: true
+                        ) { chunk in
+                            collected.append(chunk)
                         }
 
-                        attempt += 1
+                        let totalSamples = collected.reduce(0) { $0 + $1.samples.count }
+                        let decision = retry.evaluate(
+                            attempt: attempt,
+                            baseTemperature: config.temperature,
+                            totalSamples: totalSamples,
+                            sampleRate: sampleRate,
+                            wordCount: wordCount
+                        )
+
+                        switch decision {
+                        case .accept:
+                            for chunk in collected { continuation.yield(chunk) }
+                            continuation.finish()
+                            return
+                        case .retry:
+                            attempt += 1
+                        case .giveUp:
+                            if collected.isEmpty {
+                                continuation.finish(throwing: HollerError.allRetriesFailed(attempts: attempt + 1))
+                            } else {
+                                for chunk in collected { continuation.yield(chunk) }
+                                continuation.finish()
+                            }
+                            return
+                        }
                     }
                 } catch {
                     continuation.finish(throwing: error)
@@ -142,23 +148,13 @@ public final class HollerModel: @unchecked Sendable {
     }
 
     /// Create a speech session for LLM integration.
-    /// Feed text tokens via `session.feed()`, consume audio via `session.audio`.
-    /// KV cache carries over between sentences automatically (Phase 2B).
+    /// Feed text with `session.feed()`, consume audio from `session.audio`.
+    /// The talker KV cache carries over between sentences for natural prosody.
     public func makeSession(voice: String) -> SpeechSession {
         SpeechSession(actor: actor, voice: voice, configuration: configuration)
     }
 
-    /// Raw streaming test — bypasses silence pipeline, returns chunk-level data.
-    public func streamRaw(_ text: String, voice: String) async throws -> StreamingResult {
-        try await actor.generateStreaming(
-            text: text,
-            voice: voice,
-            config: configuration,
-            temperature: configuration.temperature
-        )
-    }
-
-    /// Synthesize complete audio (collects all streaming chunks).
+    /// Synthesize complete audio (collects all streamed chunks).
     public func synthesize(_ text: String, voice: String) async throws -> HollerAudio {
         var allSamples: [Float] = []
         let sr = await actor.sampleRate
@@ -170,7 +166,7 @@ public final class HollerModel: @unchecked Sendable {
         return HollerAudio(samples: allSamples, sampleRate: sr)
     }
 
-    /// Release model and GPU memory.
+    /// Release the model and its GPU memory.
     public func unload() async {
         await actor.unloadModel()
     }

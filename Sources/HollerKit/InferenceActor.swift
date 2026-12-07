@@ -4,12 +4,7 @@ import MLXAudioCore
 import MLXAudioTTS
 import MLXLMCommon
 
-public struct StreamingResult: Sendable {
-    public let chunks: [[Float]]
-    public let totalSamples: Int
-    public let ttfaMs: Double
-}
-
+/// Owns the MLX model. All inference is serialized through this actor.
 actor InferenceActor {
     private var model: Qwen3TTSModel?
     private(set) var voices: [String] = []
@@ -36,88 +31,6 @@ actor InferenceActor {
         Memory.clearCache()
     }
 
-    func generate(
-        text: String,
-        voice: String,
-        config: HollerConfiguration,
-        temperature: Float
-    ) async throws -> [Float] {
-        guard let model else {
-            throw HollerError.modelNotLoaded
-        }
-
-        let params = GenerateParameters(
-            maxTokens: config.maxTokens,
-            temperature: temperature,
-            topK: config.topK
-        )
-
-        let result = try await model.generate(
-            text: text,
-            voice: voice,
-            refAudio: nil,
-            refText: nil,
-            language: "english",
-            generationParameters: params,
-            codebooks: config.codebooks
-        )
-
-        return result.asArray(Float.self)
-    }
-
-    func generateStreaming(
-        text: String,
-        voice: String,
-        config: HollerConfiguration,
-        temperature: Float
-    ) async throws -> StreamingResult {
-        guard let model else {
-            throw HollerError.modelNotLoaded
-        }
-
-        let params = GenerateParameters(
-            maxTokens: config.maxTokens,
-            temperature: temperature,
-            topK: config.topK
-        )
-
-        let t0 = Date()
-        var chunks: [[Float]] = []
-        var ttfa: Double?
-        var totalSamples = 0
-
-        let stream = model.generateStream(
-            text: text,
-            voice: voice,
-            refAudio: nil,
-            refText: nil,
-            language: "english",
-            generationParameters: params,
-            streamingInterval: Double(config.streamingChunkTokens),
-            codebooks: config.codebooks
-        )
-
-        for try await event in stream {
-            switch event {
-            case .audio(let arr):
-                let samples = arr.asArray(Float.self)
-                if ttfa == nil {
-                    ttfa = Date().timeIntervalSince(t0) * 1000
-                }
-                chunks.append(samples)
-                totalSamples += samples.count
-            case .token, .info:
-                break
-            }
-        }
-
-        return StreamingResult(
-            chunks: chunks,
-            totalSamples: totalSamples,
-            ttfaMs: ttfa ?? Date().timeIntervalSince(t0) * 1000
-        )
-    }
-
     /// Stream generation with silence pipeline and KV cache carryover.
     func generateStreamProcessed(
         text: String,
@@ -138,7 +51,7 @@ actor InferenceActor {
             topK: config.topK
         )
 
-        var pipeline = StreamingPipeline(config: config, sampleRate: sampleRate, isCarryover: !resetDecoder, voice: voice)
+        var pipeline = StreamingPipeline(config: config, sampleRate: sampleRate, isCarryover: !resetDecoder)
         let log = config.log
 
         let stream = model.generateStream(

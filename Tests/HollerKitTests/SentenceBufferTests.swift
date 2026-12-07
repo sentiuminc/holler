@@ -70,13 +70,27 @@ struct SentenceBufferTests {
         #expect(s[1] == "How are you?")
     }
 
-    @Test("Flush returns remaining text")
+    @Test("Flush returns remaining text with terminal punctuation added")
     func flush() {
         var buf = SentenceBuffer()
         _ = buf.append("No period here")
         let remaining = buf.flush()
-        #expect(remaining == "No period here")
+        #expect(remaining == "No period here.")
         #expect(buf.isEmpty)
+    }
+
+    @Test("Flush does not double up existing punctuation")
+    func flushKeepsPunctuation() {
+        var buf = SentenceBuffer()
+        #expect(buf.append("Ask Dr.").isEmpty)  // abbreviation, not a boundary
+        #expect(buf.flush() == "Ask Dr.")
+    }
+
+    @Test("Em dash splits long clauses")
+    func emDashSplits() {
+        var buf = SentenceBuffer()
+        let s = buf.append("Let me look into it \u{2014} I think there is a simpler way. ")
+        #expect(s == ["Let me look into it \u{2014}", "I think there is a simpler way."])
     }
 
     @Test("Flush returns nil when empty")

@@ -1,139 +1,180 @@
 import Foundation
 import MLXAudioTTS
+import os
 
-/// Session for streaming text-to-speech with automatic sentence buffering
-/// and KV cache carryover between sentences.
+/// Streaming text-to-speech session for LLM output: feed text as it arrives,
+/// get audio back sentence by sentence, with the talker KV cache carried over
+/// between sentences for continuous prosody.
 ///
-/// Usage:
 /// ```swift
 /// let session = model.makeSession(voice: "kit")
 ///
-/// // Feed text and consume audio concurrently
-/// async let playback: Void = {
+/// let playback = Task {
 ///     for try await chunk in session.audio {
-///         player.scheduleBuffer(chunk)
+///         player.scheduleBuffer(chunk.samples)
 ///     }
-/// }()
+/// }
 ///
 /// for await token in llmStream {
-///     await session.feed(token)
+///     session.feed(token)
 /// }
 /// await session.finish()
-/// try await playback
+/// try await playback.value
 /// ```
-public final class SpeechSession: @unchecked Sendable {
-    private let actor: InferenceActor
-    private let voice: String
+///
+/// Thread-safe: `feed`, `finish` and `cancel` can be called from any task.
+/// Generation runs on a single background task that owns the KV cache.
+public final class SpeechSession: Sendable {
+    private struct State: Sendable {
+        var buffer = SentenceBuffer()
+        var cancelled = false
+        var finished = false
+        var generationStartDate: Date?
+    }
+
+    private let state: OSAllocatedUnfairLock<State>
     private let config: HollerConfiguration
-
-    private var sentenceBuffer = SentenceBuffer()
-    private let audioContinuation: AsyncThrowingStream<HollerAudioChunk, Error>.Continuation
-    private var cancelled = false
-
-    private let sentenceStream: AsyncStream<String>
     private let sentenceContinuation: AsyncStream<String>.Continuation
-    private var generationTask: Task<Void, Never>?
+    private let audioContinuation: AsyncThrowingStream<HollerAudioChunk, Error>.Continuation
+    private let generationTask: Task<Void, Never>
 
-    private var cacheState = Qwen3TTSModel.TalkerCacheState()
-    private var isFirstSentence = true
-    private var finished = false
-    /// Timestamp when the first sentence started generating.
-    public private(set) var generationStartDate: Date?
-
-    /// Audio output stream. Yields chunks as sentences are synthesized.
+    /// Audio output. Yields chunks as sentences are synthesized and finishes
+    /// after `finish()` once all queued text has been spoken.
     public let audio: AsyncThrowingStream<HollerAudioChunk, Error>
 
+    /// When the first sentence started generating.
+    public var generationStartDate: Date? {
+        state.withLock { $0.generationStartDate }
+    }
+
     init(actor: InferenceActor, voice: String, configuration: HollerConfiguration) {
-        self.actor = actor
-        self.voice = voice
+        let (audioStream, audioContinuation) = AsyncThrowingStream<HollerAudioChunk, Error>.makeStream()
+        let (sentenceStream, sentenceContinuation) = AsyncStream<String>.makeStream()
+        self.audio = audioStream
+        self.audioContinuation = audioContinuation
+        self.sentenceContinuation = sentenceContinuation
         self.config = configuration
 
-        let (audioStream, audioCont) = AsyncThrowingStream<HollerAudioChunk, Error>.makeStream()
-        self.audio = audioStream
-        self.audioContinuation = audioCont
+        let state = OSAllocatedUnfairLock(initialState: State())
+        self.state = state
+        let isCancelled: @Sendable () -> Bool = { state.withLock { $0.cancelled } }
 
-        let (sentStream, sentCont) = AsyncStream<String>.makeStream()
-        self.sentenceStream = sentStream
-        self.sentenceContinuation = sentCont
-
-        self.generationTask = Task { [weak self] in
-            guard let self else { return }
-            for await sentence in self.sentenceStream {
-                guard !self.cancelled else { break }
-                await self.synthesizeSentence(sentence)
+        self.generationTask = Task {
+            var synthesizer = SentenceSynthesizer(
+                actor: actor,
+                voice: voice,
+                config: configuration,
+                output: audioContinuation,
+                isCancelled: isCancelled
+            )
+            for await sentence in sentenceStream {
+                guard !isCancelled() else { break }
+                state.withLock { s in
+                    if s.generationStartDate == nil { s.generationStartDate = Date() }
+                }
+                await synthesizer.synthesize(sentence)
             }
-            if !self.cancelled {
-                self.audioContinuation.finish()
+            if !isCancelled() {
+                audioContinuation.finish()
             }
         }
     }
 
-    /// Feed text tokens. Returns immediately — sentences are queued
-    /// for generation in the background.
-    public func feed(_ text: String) {
-        if finished {
-            config.log?("[session] feed after finish (dropped): \"\(text)\"")
-        }
-        guard !cancelled, !finished else { return }
+    deinit {
+        // Let the generation task drain and exit if the session is dropped
+        // without calling finish() or cancel().
+        sentenceContinuation.finish()
+    }
 
-        let sentences = sentenceBuffer.append(text)
+    /// Feed text (any chunk size: characters, words, LLM tokens). Complete
+    /// sentences are queued for generation immediately; returns without waiting.
+    public func feed(_ text: String) {
+        let sentences: [String]? = state.withLock { s in
+            guard !s.cancelled, !s.finished else { return nil }
+            let sentences = s.buffer.append(text)
+            // Yield under the lock so sentence order matches feed order.
+            for sentence in sentences { sentenceContinuation.yield(sentence) }
+            return sentences
+        }
+        guard let sentences else {
+            config.log?("[session] feed after finish/cancel (dropped): \"\(text)\"")
+            return
+        }
         for sentence in sentences {
             config.log?("[session] sentence ready: \"\(sentence)\"")
-            sentenceContinuation.yield(sentence)
         }
     }
 
-    /// Signal that no more text will arrive. Flushes remaining
-    /// buffered text and waits for all generation to complete.
+    /// Signal that no more text will arrive. Flushes any buffered partial
+    /// sentence and waits until all audio has been generated.
     public func finish() async {
-        guard !cancelled, !finished else { return }
-        finished = true
-
-        if let remaining = sentenceBuffer.flush() {
-            config.log?("[session] flush remainder: \"\(remaining)\"")
-            sentenceContinuation.yield(remaining)
+        let remainder: String?? = state.withLock { s in
+            guard !s.cancelled, !s.finished else { return .none }
+            s.finished = true
+            let remaining = s.buffer.flush()
+            if let remaining { sentenceContinuation.yield(remaining) }
+            sentenceContinuation.finish()
+            return .some(remaining)
         }
-        sentenceContinuation.finish()
-        await generationTask?.value
+        guard let remainder else { return }
+        if let remainder { config.log?("[session] flush remainder: \"\(remainder)\"") }
+        await generationTask.value
         config.log?("[session] finished")
     }
 
-    /// Cancel the session. Stops generation, discards buffered text,
-    /// and finishes the audio stream immediately.
+    /// Stop immediately: discard buffered text, stop generation, and finish
+    /// the audio stream.
     public func cancel() {
-        cancelled = true
-        sentenceBuffer = SentenceBuffer()
+        state.withLock { s in
+            s.cancelled = true
+            s.buffer = SentenceBuffer()
+        }
         sentenceContinuation.finish()
-        generationTask?.cancel()
+        generationTask.cancel()
         audioContinuation.finish()
     }
+}
 
-    // MARK: - Internal
+/// Per-sentence generation with KV cache carryover and retries.
+/// Owned by the session's generation task, so its mutable state is never shared.
+private struct SentenceSynthesizer {
+    let actor: InferenceActor
+    let voice: String
+    let config: HollerConfiguration
+    let output: AsyncThrowingStream<HollerAudioChunk, Error>.Continuation
+    let isCancelled: @Sendable () -> Bool
 
-    /// Retry semantics matching Python server.py generate_audio():
-    /// - First attempt: use carryover cache + decoder state
-    /// - Retries: fresh cache, fresh decoder, bumped temperature
-    /// - If first attempt poisons the cache, reset it before retries
-    private func synthesizeSentence(_ text: String) async {
-        guard !cancelled else { return }
+    private var cacheState = Qwen3TTSModel.TalkerCacheState()
+    private var isFirstSentence = true
 
-        if generationStartDate == nil {
-            generationStartDate = Date()
-        }
+    init(
+        actor: InferenceActor,
+        voice: String,
+        config: HollerConfiguration,
+        output: AsyncThrowingStream<HollerAudioChunk, Error>.Continuation,
+        isCancelled: @escaping @Sendable () -> Bool
+    ) {
+        self.actor = actor
+        self.voice = voice
+        self.config = config
+        self.output = output
+        self.isCancelled = isCancelled
+    }
 
+    /// Retry semantics (same as the Python server):
+    /// - First attempt uses the carried-over cache and decoder state.
+    /// - Retries use a fresh cache and decoder with a higher temperature.
+    /// - A first attempt with no speech poisons the cache, so it is reset.
+    mutating func synthesize(_ text: String) async {
         let resetDecoder = isFirstSentence
         let wordCount = text.split(separator: " ").count
         let retry = RetryController(config: config)
         var attempt = 0
 
-        config.log?("[session] synthesize: \"\(text)\" (firstSentence=\(isFirstSentence), resetDecoder=\(resetDecoder))")
+        config.log?("[session] synthesize: \"\(text)\" (firstSentence=\(isFirstSentence))")
 
-        while !cancelled {
-            let temp = attempt == 0
-                ? config.temperature
-                : min(config.temperature + Float(attempt) * config.retryTemperatureStep, 1.0)
-
-            // First attempt: use carryover. Retries: fresh state (matching Python).
+        while !isCancelled() {
+            let temp = retry.temperature(forAttempt: attempt, baseTemperature: config.temperature)
             let useCache: Qwen3TTSModel.TalkerCacheState? = attempt == 0 ? cacheState : nil
             let useReset = attempt == 0 ? resetDecoder : true
 
@@ -143,6 +184,8 @@ public final class SpeechSession: @unchecked Sendable {
 
             do {
                 var totalSamples = 0
+                let output = self.output
+                let isCancelled = self.isCancelled
                 let aborted = try await actor.generateStreamProcessed(
                     text: text,
                     voice: voice,
@@ -150,42 +193,36 @@ public final class SpeechSession: @unchecked Sendable {
                     temperature: temp,
                     cacheState: useCache,
                     resetDecoder: useReset
-                ) { [weak self] chunk in
-                    guard let self, !self.cancelled else { return }
+                ) { chunk in
+                    guard !isCancelled() else { return }
                     totalSamples += chunk.samples.count
-                    self.audioContinuation.yield(chunk)
+                    output.yield(chunk)
                 }
 
-                if cancelled { return }
+                if isCancelled() { return }
 
-                if !aborted {
-                    config.log?("[session] completed: \(totalSamples) samples")
+                if !aborted || totalSamples > 0 {
+                    // Completed, or stopped on trailing silence after speech
+                    // was already streamed (it can't be taken back).
+                    config.log?("[session] done: \(totalSamples) samples, aborted=\(aborted)")
                     isFirstSentence = false
                     return
                 }
 
-                if totalSamples > 0 {
-                    config.log?("[session] aborted but had \(totalSamples) samples, accepting")
-                    isFirstSentence = false
-                    return
-                }
-
-                // First attempt aborted with no speech — cache is poisoned
+                // No speech at all: the carried-over cache is poisoned.
                 if attempt == 0 {
-                    config.log?("[session] first attempt failed, resetting cache")
+                    config.log?("[session] first attempt produced no speech, resetting cache")
                     cacheState = Qwen3TTSModel.TalkerCacheState()
                 }
 
-                let sampleRate = await actor.sampleRate
                 let decision = retry.evaluate(
                     attempt: attempt,
                     baseTemperature: config.temperature,
                     totalSamples: totalSamples,
-                    sampleRate: sampleRate,
+                    sampleRate: await actor.sampleRate,
                     wordCount: wordCount
                 )
-
-                config.log?("[session] retry decision: \(decision) (attempt=\(attempt), samples=\(totalSamples))")
+                config.log?("[session] retry decision: \(decision) (attempt=\(attempt))")
 
                 switch decision {
                 case .accept:
@@ -193,20 +230,15 @@ public final class SpeechSession: @unchecked Sendable {
                     return
                 case .retry:
                     attempt += 1
-                    continue
                 case .giveUp:
                     config.log?("[session] all retries failed for: \"\(text)\"")
-                    if totalSamples > 0 {
-                        isFirstSentence = false
-                    } else {
-                        isFirstSentence = true
-                    }
+                    isFirstSentence = true
                     return
                 }
             } catch {
                 config.log?("[session] error: \(error)")
-                if !cancelled {
-                    audioContinuation.finish(throwing: error)
+                if !isCancelled() {
+                    output.finish(throwing: error)
                 }
                 return
             }
