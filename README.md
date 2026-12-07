@@ -1,94 +1,93 @@
 # Holler
 
-An open-source text to speech model with 6 American voices, and a highly performant inference engine for Apple Silicon. Finetuned from [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS), and optimized for local AI assistant usecases. The inference server supports streaming text in and audio out, and has 120ms TTFA latency with an RTF of up to 2.5x depending on the configuration.
+Qwen3-TTS is one of the best text-to-speech models you can run locally, but its 0.6B model has no good English voices. Holler adds six American English voices, plus a streaming engine that runs them on your Mac.
 
-Built for [ivi](https://ivi.computer), an ambient AI assistant for macOS. We open-sourced it because Qwen3-TTS is the best local TTS model available but ships with only 2 mediocre English voices.
+- **133 ms** to first audio and **2.2x** real-time on an M1 Pro
+- Starts speaking **about 6x sooner** than stock mlx-audio streaming
+- Swift package, CLI, Python server and the full training pipeline, all open source
 
 https://github.com/user-attachments/assets/006957e2-b8e6-4b0c-a79f-b1f994781d15
 
-> **[Listen to all voice samples on HuggingFace](https://huggingface.co/sentiuminc/holler-0.6b#voices)** | **[12 vs 16 codebook comparison](https://huggingface.co/sentiuminc/holler-0.6b-6bit#codebook-comparison)**
+[Listen to all voices](https://huggingface.co/sentiuminc/holler-0.6b#voices) · [Model (bf16)](https://huggingface.co/sentiuminc/holler-0.6b) · [Model (6-bit)](https://huggingface.co/sentiuminc/holler-0.6b-6bit)
 
-## Model Variants
+## Quick start
 
-| | **bf16** | **6-bit** |
-|--|----------|-----------|
-| **Repo** | [`sentiuminc/holler-0.6b`](https://huggingface.co/sentiuminc/holler-0.6b) | [`sentiuminc/holler-0.6b-6bit`](https://huggingface.co/sentiuminc/holler-0.6b-6bit) |
-| **Size** | 2.3 GB | 1.7 GB |
-| **Use case** | Best quality, offline generation | Streaming, real-time assistants |
+Requires an Apple Silicon Mac with Xcode 26 or later.
 
-**Which should I use?**
+```bash
+git clone https://github.com/sentiuminc/holler.git && cd holler
+xcodebuild -downloadComponent MetalToolchain   # once; MLX compiles Metal shaders
+./build.sh                                     # ~3 min the first time
+./holler --text 'Hello! I am Holler, and I run entirely on your Mac.' --talk
+```
 
-- **Start with bf16 + 16 codebooks.** This is the full-precision model with all 16 codec books. Best voice fidelity, most natural prosody. Use this for anything where quality matters more than speed — pre-generated audio, content creation, or any use case where you're not streaming token-by-token from an LLM.
-
-- **Use 6-bit + 12 codebooks for streaming.** The quantized model with 12 of 16 codec books skips the highest-frequency acoustic detail for an 18% speed gain with a small quality loss. Lower RAM footprint. This is what [ivi](https://ivi.computer) uses for real-time voice responses where time-to-first-audio and RTF matter most.
-
-The weights are standard Qwen3-TTS checkpoints — you can load them with any compatible inference engine and they'll work. But Holler's own inference pipeline (both the Swift HollerKit/CLI and the Python server) exists for a reason: it's significantly faster than stock mlx-audio (~2x), and it handles the model's quirks — codec warmup silence, occasional empty generations, stochastic EOS cutoffs — so your app doesn't have to. If you just want to drop in the weights and call `generate()`, go for it. If you want it fast and reliable, use Holler's pipeline.
-
-Codebooks are configurable at inference time (not baked into the model), so you can use also 16 codebooks with the 6-bit model or 12 with bf16 if you want.
+The first run downloads the bf16 model (2.3 GB). Add `--6bit` for the smaller, faster model and `--voice nora` to pick a voice.
 
 ## Performance
 
-Measured with HollerKit (Swift), `--benchmark` mode, 6 sentences. Medians reported — TTFA varies per generation due to codec warmup silence trimming.
+M1 Pro, 16 GB, December 2026. `./holler --benchmark`: six assistant-style sentences, three rounds, medians, warm-up excluded.
 
-### M1 Pro (16GB)
+| | bf16, 16 codebooks | 6-bit, 16 codebooks | 6-bit, 12 codebooks |
+|--|--|--|--|
+| Time to first audio | 182 ms | 150 ms | 133 ms |
+| Real-time factor | 0.67 | 0.53 | 0.45 |
+| Speed | 1.5x real-time | 1.9x real-time | 2.2x real-time |
+| Peak memory | 3.3 GB | 2.6 GB | 2.6 GB |
+| Download | 2.3 GB | 1.7 GB | 1.7 GB |
 
-| Metric | bf16 / 16cb | 6-bit / 16cb | 6-bit / 12cb |
-|--------|-------------|--------------|--------------|
-| TTFA (median) | ~200ms | ~170ms | ~147ms |
-| Real-time factor | 0.68 | 0.54 | 0.47 |
-| Speed | 1.5x real-time | 1.8x real-time | 2.1x real-time |
+On an M4 Air, 6-bit with 12 codebooks measured 119 ms and 2.5x real-time (May 2026).
 
-### M4 Air (16GB)
+Time to first audio runs from the request to the first audio chunk. Like most codec language models, Qwen3-TTS often starts a generation with up to 800 ms of near-silence. Holler drops it, so the first chunk you get already contains speech.
 
-| Metric | bf16 / 16cb | 6-bit / 16cb | 6-bit / 12cb |
-|--------|-------------|--------------|--------------|
-| TTFA (median) | ~198ms | ~134ms | ~119ms |
-| Real-time factor | 0.76 | 0.45 | 0.40 |
-| Speed | 1.3x real-time | 2.2x real-time | 2.5x real-time |
+### Compared with stock mlx-audio
 
-Metal RAM: ~2.4 GB (bf16), ~1.7 GB (6-bit). Download: 2.3 GB / 1.7 GB.
+Same model, same sentences, same sampling settings, measured with [`inference/benchmark_vs_mlx_audio.py`](inference/benchmark_vs_mlx_audio.py) (Python, M1 Pro, medians of 18).
 
-**About TTFA:** This is time to first *audible speech*, not time to first audio chunk. Qwen3-TTS (like most codec language models) produces 80-800ms of near-silence at the start of each generation. Holler detects and trims this automatically, so the TTFA reported here is when you actually hear the voice start speaking. Most TTS benchmarks and providers report time to first byte or first audio frame, which includes this silence. These numbers are what you actually experience.
+| | First audio | Speech audible | Real-time factor |
+|--|--|--|--|
+| mlx-audio 0.4.2, bf16, default settings | 1,148 ms | 1,311 ms | 0.59 |
+| mlx-audio 0.4.2, bf16, tuned to 240 ms chunks | 178 ms | 216 ms | 0.65 |
+| **Holler, bf16** | **176 ms** | **207 ms** | **0.63** |
+| mlx-audio 0.4.2, 6-bit, default settings | 844 ms | 911 ms | 0.43 |
+| mlx-audio 0.4.2, 6-bit, tuned | 151 ms | 183 ms | 0.50 |
+| **Holler, 6-bit, 12 codebooks** | **129 ms** | **168 ms** | **0.42** |
+
+Out of the box, Holler starts speaking about 6x sooner than mlx-audio's default streaming. It stays ahead when you tune mlx-audio by hand. Holler's 12-codebook mode adds about 20% more throughput, and stock mlx-audio doesn't offer it.
+
+Speed is only part of the difference. Stock streaming takes complete text, always decodes all 16 codebooks and returns whatever the model produces. Holler takes a live token stream and carries prosody between sentences. It trims silence and retries when a generation comes back empty or cut short.
 
 ## Voices
 
-| Voice | Gender | Style | Description |
-|-------|--------|-------|-------------|
-| **Nora** | Female | Polished, articulate, warm | Bright, expressive |
-| **Tessa** | Female | Bright, sharp, articulate | Dry humor, quick |
-| **Kit** | Neutral | Steady, analytical, professional | Clear, warm |
-| **Dakota** | Male | Crisp, outdoorsy, steady | Grounded, natural |
-| **Joe** | Male | Bright, punchy, high energy | Casual, enthusiastic |
-| **Oliver** | Male | Deep, confident, clear | Measured, deliberate |
+| Voice | Gender | Style |
+|-------|--------|-------|
+| Nora | Female | Polished, warm, expressive |
+| Tessa | Female | Bright, sharp, dry humor |
+| Kit | Neutral | Steady, analytical, clear |
+| Dakota | Male | Grounded, steady, natural |
+| Joe | Male | Bright, punchy, casual |
+| Oliver | Male | Deep, confident, measured |
 
-Each voice was designed with Qwen3-TTS VoiceDesign, cloned into 300-500 training clips, enhanced, manually curated, and fine-tuned into the 0.6B model. See [How This Model Was Made](#how-this-model-was-made) for the full pipeline.
+We designed every voice from a text description with Qwen3-TTS VoiceDesign. None of them is a clone of a real person. Reference clips, ref texts and training manifests are in [`voices/`](voices/VOICES.md).
 
-## Ways to use it
+## Models
 
-- **[CLI](#cli)** — run `./holler --text 'Hello' --talk`. Zero setup, uses HollerKit under the hood. **Recommended** — produces the most stable, natural-sounding audio.
-- **[HollerKit](#hollerkit-swift-package)** (Swift) — native Swift package for macOS apps. Stream text in, get audio out. Best for production integration.
-- **[Python server](#python-server)** — HTTP API with streaming audio. Good for quick integration or non-Swift projects.
+| | [`sentiuminc/holler-0.6b`](https://huggingface.co/sentiuminc/holler-0.6b) | [`sentiuminc/holler-0.6b-6bit`](https://huggingface.co/sentiuminc/holler-0.6b-6bit) |
+|--|--|--|
+| Precision | bf16 | 6-bit affine, group size 64 |
+| Download | 2.3 GB | 1.7 GB |
+| Best for | Highest quality | Real-time assistants |
 
-## HollerKit (Swift Package)
+bf16 with 16 codebooks sounds best. 6-bit with 12 codebooks is fastest, and ivi uses it. It drops the four highest-frequency codebooks for a small loss in detail ([listen to the difference](https://huggingface.co/sentiuminc/holler-0.6b-6bit#codebook-comparison)). You pick the codebook count at inference time, so any combination works.
 
-Native Swift library for integrating Holler into macOS apps.
+The weights are standard Qwen3-TTS checkpoints and load in any compatible engine, including stock mlx-audio.
 
-The model works fine with plain inference — generate text, get audio. But real assistant use cases need more: text arrives as a stream of tokens from an LLM, you need continuous speech output without gaps, and the model occasionally produces silence or artifacts that need to be caught and retried. HollerKit handles all of this:
+## HollerKit (Swift)
 
-- **Sentence buffering** — feed text in any chunk size (characters, words, LLM tokens), HollerKit accumulates and splits on sentence boundaries automatically
-- **Streaming generation** — audio chunks stream out as they're generated, no waiting for the full sentence
-- **KV cache carryover** — prosody carries naturally across sentences instead of each sentence starting cold
-- **Silence detection** — codec warmup silence is trimmed, post-speech silence triggers early cutoff
-- **Retry logic** — failed generations (no speech, too short) are caught and retried with bumped temperature
-- **Streaming AGC** — automatic gain control targeting -20 LUFS, equalizes loudness across all voices in real-time
-
-### Quick Start
-
-Add HollerKit to your `Package.swift`:
+HollerKit is built for voice assistants. Feed it LLM tokens as they arrive and get audio chunks back. It splits text into sentences and carries the model's KV cache across them, so prosody flows naturally. It also trims the codec's leading silence, retries failed generations and evens out loudness across voices.
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/sentiuminc/holler.git", from: "1.0.0"),
+    .package(url: "https://github.com/sentiuminc/holler.git", from: "0.11.0"),
 ],
 targets: [
     .target(name: "MyApp", dependencies: [
@@ -97,200 +96,136 @@ targets: [
 ]
 ```
 
-Generate speech:
+Build your app with Xcode so it compiles MLX's Metal shaders.
 
 ```swift
 import HollerKit
 
-let model = try await HollerModel.load()
+let model = try await HollerModel.load()   // sentiuminc/holler-0.6b; or pass repo: / a local path
 
-// Simple: text in, audio out
+// Text in, audio out (24 kHz mono Float samples)
 let audio = try await model.synthesize("Hello world", voice: "kit")
-// audio.samples: [Float], audio.sampleRate: 24000
 
-// Streaming: get audio chunks as they're generated
+// Stream chunks as they're generated
 for try await chunk in model.stream("Hello world", voice: "kit") {
-    player.scheduleBuffer(chunk.samples)
+    play(chunk.samples)
 }
 
-// LLM integration: feed tokens, get audio
+// LLM integration: feed tokens as they arrive, play audio as it's ready
 let session = model.makeSession(voice: "kit")
-
-// Consumer side — runs concurrently
-Task {
-    for try await chunk in session.audio {
-        player.scheduleBuffer(chunk.samples)
-    }
+let playback = Task {
+    for try await chunk in session.audio { play(chunk.samples) }
 }
-
-// Producer side — feed text as it arrives from the LLM
 for await token in llmStream {
     session.feed(token)
 }
 await session.finish()
+try await playback.value
 ```
 
-If you just need to generate speech from complete text (not streaming from an LLM), `model.synthesize()` or `model.stream()` are all you need — no session required.
-
-### CLI
-
-```bash
-# Build once (~3 min first time)
-./build.sh
-
-# Speak text through your speakers
-./holler --text 'Hello world' --talk
-
-# Save to file
-./holler --text 'Hello world' --output hello.wav
-
-# Simulate LLM streaming (token-by-token with sentence buffering)
-./holler --session --text 'Sure. Let me check that for you. I think the answer is forty two.'
-
-# Benchmark
-./holler --benchmark
-
-# Debug mode — see the full pipeline (sentence splits, chunk RMS, cache state, retries)
-./holler --session --debug --text 'Your text here'
-```
-
-> `build.sh` uses xcodebuild under the hood because MLX requires compiled Metal shaders (`.metallib`) which only Xcode can produce. `swift build` compiles the Swift code but skips Metal.
-
-### Configuration
+Configuration:
 
 ```swift
 var config = HollerConfiguration()
-config.temperature = 0.7          // Sampling temperature
-config.codebooks = 16             // Codec books (16 = best quality, 12 = fast streaming)
-config.maxRetries = 3             // Retry attempts on failed generation
-config.log = { print($0) }       // Enable debug logging
+config.codebooks = 12          // 16 = best quality (default), 12 = fastest
+config.temperature = 0.7       // default
+config.maxRetries = 3          // retries when a generation has no speech or is too short
+config.targetLUFS = -20        // loudness target; nil turns the AGC off
+config.log = { print($0) }     // pipeline debug logging
 
-// Default model is sentiuminc/holler-0.6b (bf16)
-// For faster streaming, use the 6-bit variant:
 let model = try await HollerModel.load(repo: "sentiuminc/holler-0.6b-6bit", configuration: config)
 ```
 
-## Python Server
+`HollerModel` and `SpeechSession` are thread-safe. Inference runs on one actor, and you can call `feed`, `finish` and `cancel` from any task.
 
-HTTP API with streaming audio. Stable enough for production use — we run it in our own development pipeline.
-
-### Quick Start
+## CLI
 
 ```bash
-git clone https://github.com/sentiuminc/holler.git
-cd holler
+./holler --text 'Hello world' --talk                # play through speakers
+./holler --text 'Hello world' -o hello.wav           # save to a file
+./holler --session --text 'Sure. Let me check.'     # simulate token-by-token LLM input
+./holler --benchmark --6bit --codebooks 12           # reproduce the table above
+./holler --session --debug --text '...'              # show sentence splits, chunks, retries
+./holler --help
+```
+
+## Python server
+
+```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-
-# Start the server (downloads sentiuminc/holler-0.6b from HuggingFace on first run, ~2.3GB)
-python3 inference/server.py
-
-# Or use the 6-bit model for lower RAM:
+python3 inference/server.py               # downloads sentiuminc/holler-0.6b on first run
 python3 inference/server.py -c sentiuminc/holler-0.6b-6bit
-
-# Open http://localhost:8100 in your browser, or:
-curl "http://localhost:8100/tts?text=Hello+world" -o hello.wav
 ```
 
-### API
-
-#### `POST /speak` — Streaming audio
-
-Returns audio as it's generated. Float32 PCM at 24kHz, chunked transfer encoding.
+Then open http://127.0.0.1:8100 for the test page, or:
 
 ```bash
-curl -X POST http://localhost:8100/speak \
+curl "http://127.0.0.1:8100/tts?text=Hello+world&voice=kit" -o hello.wav
+
+curl -X POST http://127.0.0.1:8100/speak \
   -H "Content-Type: application/json" \
-  -d '{"text": "The weather looks great today.", "voice": "kit"}'
+  -d '{"text": "The weather looks great today.", "voice": "kit"}'   # streams float32 PCM, 24 kHz
 ```
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `text` | string | required | Text to speak |
-| `voice` | string | first available | Voice name |
-| `temperature` | float | 0.7 | Sampling temperature |
-| `top_k` | int | 50 | Top-k sampling |
-| `n_codebooks` | int | 16 | Codec books (16 best quality, 12 fastest) |
-| `continue` | bool | false | Carry over prosody from previous generation |
+`POST /speak` accepts `text`, `voice` (default `kit`), `temperature` (0.7), `top_k` (50), `n_codebooks` (16) and `continue` (carry prosody over from the previous request). Other endpoints: `GET /health`, `GET /benchmark`. The server listens on 127.0.0.1; pass `--host 0.0.0.0` to expose it on your network.
 
-#### `GET /tts` — WAV file
+## How the voices were made
 
-```bash
-curl "http://localhost:8100/tts?text=Hello+world&voice=kit" -o hello.wav
-```
+We built Holler as the voice of [ivi](https://ivi.computer), a macOS assistant, and open-sourced all of it. Holler is a full supervised fine-tune of [Qwen3-TTS-12Hz-0.6B-Base](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) on synthetic data:
 
-#### Other endpoints
-
-| Endpoint | Description |
-|----------|-------------|
-| `GET /health` | Server status, model name, available voices |
-| `GET /benchmark` | 6-sentence benchmark with TTFA/RTF results |
-| `GET /` | Browser test UI with real-time playback |
-
-## How This Model Was Made
-
-Holler is a supervised fine-tune of [Qwen3-TTS-12Hz-0.6B](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) with custom voice data. The full pipeline and all tooling are in this repo — here's what we did and what we learned.
-
-### Pipeline
-
-1. **Voice design** — describe a voice character in text, generate reference audio with [Qwen3-TTS VoiceDesign](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign) (1.7B model). Multiple rounds of candidates per voice, pick the best 7-11s clip.
-2. **Data generation** — clone 500 training clips per voice using the reference audio with Qwen3-TTS 1.7B-Base. Runs locally on Apple Silicon via mlx-audio.
-3. **Enhancement** — DeepFilterNet3 noise removal (single pass only — never cascade enhancers), K-weighted LUFS normalization to -22, IIR notch de-esser at 5500Hz Q=3.0.
-4. **Curation** — manual listening pass with `tools/curate_clips.py` (clip tinder). Typically keeps 300-400 of 500 clips.
-5. **Training** — SFT on a CUDA GPU (Vast.ai, 3090+, ~$0.15/hr). See recipe below.
-6. **Quantization** — 6-bit affine g64 via `mlx_audio.convert` for the fast variant.
-
-Full details in [`docs/training-runbook.md`](docs/training-runbook.md).
-
-### Recipe
-
-<!-- TODO: Read session logs and expand with more detail on learnings -->
+1. Design: describe a voice in text and generate candidates with [Qwen3-TTS VoiceDesign](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign) (1.7B). Pick a clean 7-11 second reference by ear.
+2. Generate: clone ~500 clips per voice from the reference with Qwen3-TTS 1.7B on a Mac.
+3. Enhance: trim silence, normalize loudness (K-weighted, -22 LUFS), and notch out harsh sibilance at 5.5 kHz.
+4. Curate: listen to every clip and keep the good ones. 2,240 clips made the cut across the six voices.
+5. Train: all six voices together on one rented GPU (an RTX 3090 costs about $0.15/hour).
+6. Quantize: 6-bit affine for the fast model.
 
 ```
-lr=5e-7, cosine warmup scheduler
-2 epochs, batch_size=2, grad_accum=4, weight_decay=0.01
-Embedding normalization: L2-norm all ECAPA-TDNN speaker embeddings to magnitude 10.0
-All training data at uniform -22 LUFS
+lr 5e-7, cosine schedule with 10% warmup, 2 epochs
+batch size 2, gradient accumulation 4, weight decay 0.01, bf16
+speaker embeddings L2-normalized to magnitude 10
 ```
 
-### What We Learned
+What made multi-voice training work:
 
-- **lr=5e-7 with cosine warmup** is the sweet spot for multi-voice. lr=1e-7 (the community standard for single-voice) is too conservative — cosine barely decays. The scheduler `total_steps` must be `(steps_per_epoch × num_epochs) / grad_accum` to get a proper curve.
-- **Embedding normalization is critical** for multi-voice. The ECAPA-TDNN speaker encoder bakes loudness into embeddings — voices with louder refs get higher embedding norms, causing the model to generate hotter output. L2-normalizing to magnitude 10.0 strips loudness while preserving voice identity (direction).
-- **Uniform LUFS across all voices.** Per-voice LUFS adjustments cause unpredictable cross-voice interference through shared transformer weights.
-- **2 epochs optimal.** 3 epochs overfits. Weight decay 0.01 (0.05 is too aggressive, kills voice character).
-- **Ref audio length matters.** 7-11s refs produce consistent voice identity. 4-5s refs are variable.
-- **Temperature 0.7 at inference** (the default) gives the best prosody. Training data was generated at 0.85 — going lower than 0.7 makes speech sound rushed.
+- Normalize the speaker embeddings. The speaker encoder bakes loudness into each voice's embedding. Louder references produced hotter voices, and fixing one voice's level shifted the others. Normalizing every embedding to the same magnitude keeps the identity and removes the loudness.
+- Fix the cosine schedule. The scheduler steps once per optimizer step, so divide total steps by gradient accumulation. Otherwise the learning rate barely decays.
+- Use lr 5e-7. The 1e-7 that works for single voices is too low to separate six voices, and 2e-6 or higher destroys the end-of-speech token.
+- Keep loudness uniform. Per-voice adjustments interfere with each other through the shared weights. Nora is the one exception: she runs hot, so we train her 2 dB quieter.
+- Train two epochs and use longer references. Three epochs overfit, and 7-11 second references give a much more stable voice than 4-5 second ones.
 
-Scripts: `training/sft_12hz.py` (single-voice), `training/sft_12hz_multivoice.py` (multi-voice with per-voice JSONL and cached embedding injection).
+At inference, the codec decoder's hard clipping was the main source of audible pops. Holler's [mlx-audio-swift fork](https://github.com/sentiuminc/mlx-audio-swift) replaces it with peak normalization, and a streaming AGC keeps all six voices within ~1.2 dB of each other.
 
-### Tools
+The complete recipe, scripts, quality targets and gotchas are in [`docs/training-runbook.md`](docs/training-runbook.md).
 
-```bash
-# Enhance training data
-.venv-enhance-audio/bin/python tools/enhance_clean.py --voice <name>
+## Repository
 
-# Analyze voice quality (spectral, LUFS, peak stats)
-.venv-enhance-audio/bin/python tools/analyze_voice_quality.py --source <dir> --label <name> --n 80
-
-# Manual curation (clip tinder — listen, keep/skip)
-.venv-enhance-audio/bin/python tools/curate_clips.py --voice <name>
-
-# Quality benchmark (Whisper-based WER + gap analysis)
-.venv/bin/python tools/benchmark_quality.py --checkpoint <path> --mode raw --temperature 0.7
 ```
+Sources/HollerKit/     Swift library
+Sources/HollerCLI/     holler CLI
+Tests/HollerKitTests/  unit tests (sentence splitting, silence handling, streaming pipeline, retries)
+inference/             Python server and the mlx-audio comparison benchmark
+tools/                 voice design, data generation, enhancement, curation, quality benchmarks
+training/              fine-tuning scripts (single- and multi-voice) and GPU setup
+voices/                reference clips and curated training manifests
+docs/                  training runbook
+```
+
+Run the tests with `swift test`; they don't need a model.
+
+## Known limitations
+
+- Occasionally the model ends a sentence a word early or produces no speech. HollerKit retries empty generations, but it can't undo a short cutoff once the audio has played.
+- Prosody degrades after many carried-over sentences in one session (roughly 150+ cached tokens).
+- Open issues: HollerKit can mistake a long mid-sentence pause for the end of speech ([#1](https://github.com/sentiuminc/holler/issues/1)). Streaming loudness control can make the volume drift slightly ([#2](https://github.com/sentiuminc/holler/issues/2)).
 
 ## Requirements
 
-- macOS with Apple Silicon (M1 or later)
-- For Swift: [Xcode 16+](https://developer.apple.com/xcode/) (full app, not just Command Line Tools — MLX requires Metal shader compilation which only Xcode provides)
-- For Python: Python 3.13+
-- ~2GB free RAM for inference (6-bit), ~2.5GB for bf16
-
-## Attribution
-
-Holler is a fine-tune of [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) by the Qwen team at Alibaba Cloud (Apache 2.0). All credit for the underlying architecture goes to them.
+- Apple Silicon Mac, macOS 14+
+- Swift: Xcode 26+ with the Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`)
+- Python: 3.13+ (tested on 3.14)
 
 ## License
 
-Apache 2.0
+Apache 2.0, see [LICENSE](LICENSE). Holler is a fine-tune of [Qwen3-TTS](https://github.com/QwenLM/Qwen3-TTS) by the Qwen team at Alibaba Cloud (Apache 2.0); all credit for the underlying model goes to them.
