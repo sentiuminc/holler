@@ -2,7 +2,7 @@
 
 Qwen3-TTS is one of the best text-to-speech models you can run locally, but its 0.6B model has no good English voices. Holler adds six American English voices, plus a streaming engine that runs them on your Mac.
 
-- **133 ms** to first audio and **2.2x** real-time on an M1 Pro
+- **120 ms** to first audio and **2.5x** real-time on an M4 Air (133 ms / 2.2x on M1 Pro)
 - Starts speaking **about 6x sooner** than stock mlx-audio streaming
 - Swift package, CLI, Python server and the full training pipeline, all open source
 
